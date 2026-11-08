@@ -38,6 +38,7 @@ COPY extra-vars.json /home/everweb/extra-vars.json
 COPY package-lock.json /home/everweb/package-lock.json
 COPY package.json /home/everweb/package.json
 COPY sidedish.js /home/everweb/sidedish.js
+COPY safe-path.js /home/everweb/safe-path.js
 COPY public /home/everweb/public
 COPY password.hash /home/everweb/password.hash
 COPY contract/dist/ /home/everweb/contract/

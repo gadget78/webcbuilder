@@ -10,6 +10,8 @@ const basicAuth = require('express-basic-auth');
 const HotPocket = require('hotpocket-js-client');
 const BSON = require('bson');
 const crypto = require('crypto');
+// Path containment for every client-supplied path (TJ / Electro⚡Nickels)
+const { inside, isPlainName } = require('./safe-path');
 const app = express();
 const rateLimit = require('express-rate-limit');
 const vm = require('vm');
@@ -81,16 +83,18 @@ function getUploadSuffix() {
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
     let folder = req.headers['x-upload-folder'] || '';
-    folder = decodeURIComponent(folder).trim();
+    try { folder = decodeURIComponent(folder).trim(); } catch (e) { return cb(new Error('Bad upload folder')); }
 
-    const safeFolder = path.normalize(folder).replace(/^([\.\/]+)+/, '').replace(/^(\.{2,})(\/|\|$)/, '');
-    const folderPath = path.join(__dirname, 'public', safeFolder);
+    const folderPath = inside(path.join(__dirname, 'public'), folder);
+    if (!folderPath) return cb(new Error('Upload folder must be inside public'));
     console.log('Uploading to folder:', folderPath);
 
     fs.mkdirSync(folderPath, { recursive: true });
     cb(null, folderPath);
   },
   filename: function (req, file, cb) {
+    // Never trust the multipart parser to strip folders (TJ / Electro⚡Nickels)
+    if (!isPlainName(file.originalname)) return cb(new Error('Upload filename must be a single name'));
     cb(null, file.originalname);
   }
 });
@@ -139,14 +143,27 @@ app.post('/admin/upload', adminRateLimiter, authMiddleware, upload.fields([{ nam
   const chunkNo = parseInt(req.body.chunkNo);
   const totalChunks = parseInt(req.body.totalChunks);
   const filename = req.body.filename;
-  const uploadPath = decodeURIComponent(req.headers['x-upload-folder'] || '').trim();
+  let uploadPath = '';
+  try { uploadPath = decodeURIComponent(req.headers['x-upload-folder'] || '').trim(); } catch (e) {
+    return res.status(400).json({ error: 'Bad upload folder.' });
+  }
 
   if (!filename || isNaN(chunkNo) || isNaN(totalChunks)) {
     return res.status(400).json({ error: 'Missing chunk metadata or filename.' });
   }
+  if (!isPlainName(filename)) {
+    return res.status(400).json({ error: 'Filename must be a single name with no folder part.' });
+  }
+  if (!Number.isInteger(chunkNo) || !Number.isInteger(totalChunks) || chunkNo < 1 || totalChunks < 1 || chunkNo > totalChunks) {
+    return res.status(400).json({ error: 'Bad chunk numbers.' });
+  }
 
-  const safeFolder = path.normalize(uploadPath).replace(/^([\.\/]+)+/, '');
-  const tempDir = path.join(__dirname, 'uploads_temp', safeFolder, filename);
+  const finalDir = inside(path.join(__dirname, 'public'), uploadPath);
+  const tempParent = inside(path.join(__dirname, 'uploads_temp'), uploadPath);
+  if (!finalDir || !tempParent) {
+    return res.status(400).json({ error: 'Upload folder must be inside public.' });
+  }
+  const tempDir = path.join(tempParent, filename);
 
   fs.mkdirSync(tempDir, { recursive: true });
 
@@ -164,7 +181,6 @@ app.post('/admin/upload', adminRateLimiter, authMiddleware, upload.fields([{ nam
   const chunks = fs.readdirSync(tempDir).filter(f => f.startsWith('chunk_'));
 
   if (chunks.length === totalChunks) {
-    const finalDir = path.join(__dirname, 'public', safeFolder);
     fs.mkdirSync(finalDir, { recursive: true });
 
     const finalPath = path.join(finalDir, filename);
@@ -1284,18 +1300,17 @@ adminRouter.get('/list-morefunctions', adminRateLimiter, authMiddleware, async (
 adminRouter.post('/morefunctions-fetch', adminRateLimiter, authMiddleware, async (req, res) => {
   const { version } = req.body;
 
-  if (!version || typeof version !== 'string') {
+  // A version is one plain folder name, never a path (TJ / Electro⚡Nickels)
+  if (!version || typeof version !== 'string' || !isPlainName(version)) {
     return res.status(400).json({ error: 'Missing or invalid version name.' });
   }
 
   try {
-    const sourcePath = path.join(
-      '/contract/contract_fs/seed/state/more_versions',
-      version,
-      'morefunctions.json'
-    );
+    const versionDir = inside('/contract/contract_fs/seed/state/more_versions', version, { allowRoot: false });
+    if (!versionDir) return res.status(400).json({ error: 'Missing or invalid version name.' });
+    const sourcePath = path.join(versionDir, 'morefunctions.json');
 
-    if (!fs.existsSync(sourcePath)) {
+    if (!fs.existsSync(sourcePath) || !fs.lstatSync(sourcePath).isFile()) {
       return res.status(404).json({ error: `Version '${version}' does not exist.` });
     }
 
@@ -1662,11 +1677,11 @@ adminRouter.get('/trace-log', adminRateLimiter, authMiddleware, (req, res) => {
 
 adminRouter.get('/checksum', adminRateLimiter, authMiddleware, (req, res) => {
   const relPath = req.query.path;
-  if (!relPath || relPath.includes('..')) {
+  const fullPath = relPath ? inside(path.join(__dirname, 'public'), relPath, { allowRoot: false }) : null;
+  if (!fullPath) {
     return res.status(400).json({ error: 'Invalid path' });
   }
 
-  const fullPath = path.join(__dirname, 'public', relPath);
   if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
     return res.status(404).json({ error: 'File not found' });
   }
@@ -1677,11 +1692,11 @@ adminRouter.get('/checksum', adminRateLimiter, authMiddleware, (req, res) => {
 });
 adminRouter.get('/cluster-checksum', adminRateLimiter, authMiddleware, (req, res) => {
   const relPath = req.query.path;
-  if (!relPath || relPath.includes('..')) {
+  const fullPath = relPath ? inside(CLUSTER_ROOT, relPath, { allowRoot: false }) : null;
+  if (!fullPath) {
     return res.status(400).json({ error: 'Invalid path' });
   }
 
-  const fullPath = path.join(CLUSTER_ROOT, relPath);
   if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
     return res.status(404).json({ error: 'File not found' });
   }
@@ -1698,9 +1713,9 @@ adminRouter.post('/cluster-checksums', adminRateLimiter, authMiddleware, (req, r
 
   const checksums = {};
   for (const relPath of files) {
-    if (relPath.includes('..')) continue;
+    const fullPath = inside(CLUSTER_ROOT, relPath, { allowRoot: false });
+    if (!fullPath) continue;
 
-    const fullPath = path.join(CLUSTER_ROOT, relPath);
     if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
       const buffer = fs.readFileSync(fullPath);
       const hash = crypto.createHash('sha256').update(buffer).digest('hex');
@@ -1715,11 +1730,11 @@ adminRouter.post('/cluster-checksums', adminRateLimiter, authMiddleware, (req, r
 
 adminRouter.get('/file-info', adminRateLimiter, authMiddleware, (req, res) => {
   const relPath = req.query.path;
-  if (!relPath || relPath.includes('..')) {
+  const fullPath = relPath ? inside(path.join(__dirname, 'public'), relPath, { allowRoot: false }) : null;
+  if (!fullPath) {
     return res.status(400).json({ error: 'Invalid path' });
   }
 
-  const fullPath = path.join(__dirname, 'public', relPath);
   if (!fs.existsSync(fullPath)) {
     return res.status(404).json({ error: 'File not found' });
   }
@@ -1733,15 +1748,18 @@ adminRouter.get('/file-info', adminRateLimiter, authMiddleware, (req, res) => {
 adminRouter.post('/fetch-sidedish', adminRateLimiter, authMiddleware, async (req, res) => {
   const { version } = req.body;
 
-  if (!version || typeof version !== 'string') {
+  // A version is one plain folder name, never a path (TJ / Electro⚡Nickels)
+  if (!version || typeof version !== 'string' || !isPlainName(version)) {
     return res.status(400).json({ error: 'Missing or invalid version name.' });
   }
 
-  const clusterPath = path.join('/contract/contract_fs/seed/state/sidedish_versions', version, 'sidedish.js');
+  const versionDir = inside('/contract/contract_fs/seed/state/sidedish_versions', version, { allowRoot: false });
+  if (!versionDir) return res.status(400).json({ error: 'Missing or invalid version name.' });
+  const clusterPath = path.join(versionDir, 'sidedish.js');
   const localPath = path.join(__dirname, 'public', 'sidedish.js');
 
   try {
-    if (!fs.existsSync(clusterPath)) {
+    if (!fs.existsSync(clusterPath) || !fs.lstatSync(clusterPath).isFile()) {
       return res.status(404).json({ error: `sidedish.js version '${version}' not found in cluster.` });
     }
 
@@ -1757,15 +1775,17 @@ adminRouter.post('/fetch-sidedish', adminRateLimiter, authMiddleware, async (req
 adminRouter.post('/fetch-version', adminRateLimiter, authMiddleware, async (req, res) => {
   const { version } = req.body;
 
-  if (!version || typeof version !== 'string') {
+  // A version is one plain folder name, never a path (TJ / Electro⚡Nickels)
+  if (!version || typeof version !== 'string' || !isPlainName(version)) {
     return res.status(400).json({ error: 'Missing or invalid version name.' });
   }
 
-  const versionPath = path.join('/contract/contract_fs/seed/state/versions', version);
+  const versionPath = inside('/contract/contract_fs/seed/state/versions', version, { allowRoot: false });
+  if (!versionPath) return res.status(400).json({ error: 'Missing or invalid version name.' });
   const localRoot = path.join(__dirname, 'public');
 
   try {
-    if (!fs.existsSync(versionPath)) {
+    if (!fs.existsSync(versionPath) || !fs.lstatSync(versionPath).isDirectory()) {
       return res.status(404).json({ error: 'Version folder not found in cluster.' });
     }
 
@@ -1774,7 +1794,12 @@ adminRouter.post('/fetch-version', adminRateLimiter, authMiddleware, async (req,
 
       for (const entry of entries) {
         const src = path.join(srcDir, entry.name);
-        const dest = path.join(destDir, entry.name);
+        // Destination must stay inside public and must not be a symlink (TJ / Electro⚡Nickels)
+        const dest = inside(localRoot, path.relative(localRoot, path.join(destDir, entry.name)), { allowRoot: false });
+        if (!dest) throw new Error('Version contains a path that leaves public: ' + entry.name);
+        let existing = null;
+        try { existing = fs.lstatSync(dest); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        if (existing && existing.isSymbolicLink()) throw new Error('Refusing to write through a symlink: ' + entry.name);
 
         if (entry.isDirectory()) {
           fs.mkdirSync(dest, { recursive: true });
@@ -1899,11 +1924,12 @@ adminRouter.post('/vote-delete', adminRateLimiter, authMiddleware, async (req, r
 
 const servePath = path.join(__dirname, 'public', 'live');
 app.use(express.static(servePath));
-adminRouter.get('/list-files', (req, res) => {
+adminRouter.get('/list-files', adminRateLimiter, authMiddleware, (req, res) => {
   const relPath = req.query.folder || '';
-  const targetPath = path.join(__dirname, 'public', relPath);
+  const targetPath = inside(path.join(__dirname, 'public'), relPath);
+  if (!targetPath) return res.status(400).json({ error: 'Invalid path' });
 
-  if (!fs.existsSync(targetPath)) {
+  if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isDirectory()) {
     return res.status(404).json({ error: 'Folder not found' });
   }
 
@@ -1918,19 +1944,19 @@ adminRouter.get('/list-files', (req, res) => {
 
 adminRouter.post('/delete-files', adminRateLimiter, authMiddleware, (req, res) => {
   const files = req.body.files || [];
+  if (!Array.isArray(files)) return res.status(400).send({ error: 'files must be a list' });
   files.forEach(file => {
-    const filePath = path.join(__dirname, 'public', file);
-    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    const filePath = inside(path.join(__dirname, 'public'), file, { allowRoot: false });
+    if (filePath && fs.existsSync(filePath) && fs.lstatSync(filePath).isFile()) fs.unlinkSync(filePath);
   });
   res.send({ message: 'Files deleted successfully' });
 });
 
 adminRouter.post('/create-folder', adminRateLimiter, authMiddleware, (req, res) => {
-  let basePath = 'public';
-  if (typeof req.body.base === 'string' && req.body.base.trim() !== '') {
-    basePath = path.join('public', req.body.base);
-  }
-  const folderPath = path.join(__dirname, basePath, req.body.folder);
+  const base = (typeof req.body.base === 'string') ? req.body.base.trim() : '';
+  if (typeof req.body.folder !== 'string') return res.status(400).send({ error: 'Missing folder' });
+  const folderPath = inside(path.join(__dirname, 'public'), path.posix.join(base.replace(/\\/g, '/'), req.body.folder.replace(/\\/g, '/')), { allowRoot: false });
+  if (!folderPath) return res.status(400).send({ error: 'Invalid path' });
   fs.mkdirSync(folderPath, { recursive: true });
   res.send({ message: 'Folder created' });
 });
@@ -1939,7 +1965,8 @@ adminRouter.post('/delete-folder', adminRateLimiter, authMiddleware, (req, res) 
   if (!req.body.folder || req.body.folder.trim() === '') {
     return res.status(400).send({ error: 'Deleting the root public folder is not allowed' });
   }
-  const folderPath = path.join(__dirname, 'public', req.body.folder);
+  const folderPath = inside(path.join(__dirname, 'public'), req.body.folder, { allowRoot: false });
+  if (!folderPath) return res.status(400).send({ error: 'Invalid path' });
   if (fs.existsSync(folderPath)) {
     fs.rmSync(folderPath, { recursive: true, force: true });
     res.send({ message: 'Folder deleted' });
@@ -1952,8 +1979,9 @@ adminRouter.get('/file', adminRateLimiter, authMiddleware, (req, res) => {
   const relPath = req.query.path;
   if (!relPath) return res.status(400).json({ error: 'Missing path' });
 
-  const fullPath = path.join(__dirname, 'public', relPath);
-  if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'File not found' });
+  const fullPath = inside(path.join(__dirname, 'public'), relPath, { allowRoot: false });
+  if (!fullPath) return res.status(400).json({ error: 'Invalid path' });
+  if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) return res.status(404).json({ error: 'File not found' });
 
   const content = fs.readFileSync(fullPath, 'utf-8');
   res.send({ content });
@@ -1964,8 +1992,9 @@ adminRouter.post('/file', adminRateLimiter, authMiddleware, (req, res) => {
   if (!filePath) return res.status(400).json({ error: 'Missing file path' });
 
   const baseDir = path.join(__dirname, 'public');
-  const oldFull = path.join(baseDir, filePath);
-  const finalFull = newPath ? path.join(baseDir, newPath) : oldFull;
+  const oldFull = inside(baseDir, filePath, { allowRoot: false });
+  const finalFull = newPath ? inside(baseDir, newPath, { allowRoot: false }) : oldFull;
+  if (!oldFull || !finalFull) return res.status(400).json({ error: 'Invalid path' });
 
   if (newPath && newPath !== filePath) {
     if (fs.existsSync(oldFull)) {
@@ -2196,12 +2225,12 @@ adminRouter.get('/browse-cluster', adminRateLimiter, authMiddleware, (req, res) 
 
 adminRouter.get('/read-cluster', adminRateLimiter, authMiddleware, (req, res) => {
   const relPath = req.query.path;
-  if (!relPath || relPath.includes('..')) {
+  const fullPath = relPath ? inside(CLUSTER_ROOT, relPath, { allowRoot: false }) : null;
+  if (!fullPath) {
     console.warn('Invalid path attempt:', relPath);
     return res.status(400).json({ error: 'Invalid path' });
   }
 
-  const fullPath = path.join(CLUSTER_ROOT, relPath);
   console.log('Full path requested:', fullPath);
 
   if (!fs.existsSync(fullPath)) {
@@ -2260,11 +2289,11 @@ adminRouter.get('/read-cluster', adminRateLimiter, authMiddleware, (req, res) =>
 
 adminRouter.get('/download-cluster', authMiddleware, (req, res) => {
   const relPath = req.query.path;
-  if (!relPath || relPath.includes('..')) {
+  const fullPath = relPath ? inside(CLUSTER_ROOT, relPath, { allowRoot: false }) : null;
+  if (!fullPath) {
     return res.status(400).json({ error: 'Invalid path' });
   }
 
-  const fullPath = path.join(CLUSTER_ROOT, relPath);
   if (!fs.existsSync(fullPath) || fs.statSync(fullPath).isDirectory()) {
     return res.status(404).json({ error: 'File not found' });
   }
