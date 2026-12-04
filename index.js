@@ -1934,10 +1934,14 @@ adminRouter.get('/list-files', adminRateLimiter, authMiddleware, (req, res) => {
   }
 
   const items = fs.readdirSync(targetPath, { withFileTypes: true });
-  const result = items.map(item => ({
-    name: item.name,
-    type: item.isDirectory() ? 'folder' : 'file'
-  }));
+  const result = items.map(item => {
+    const entry = { name: item.name, type: item.isDirectory() ? 'folder' : 'file' };
+    // Size in bytes for regular files, so file managers can show it without downloading.
+    if (item.isFile()) {
+      try { entry.size = fs.statSync(path.join(targetPath, item.name)).size; } catch (e) { /* leave size out */ }
+    }
+    return entry;
+  });
 
   res.json(result);
 });
